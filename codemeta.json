@@ -1,0 +1,51 @@
+{
+  "@context": "https://doi.org/10.5063/schema/codemeta-2.0",
+  "@type": "SoftwareSourceCode",
+  "name": "causal-sheaf",
+  "alternateName": "causal-wm",
+  "version": "0.1.0",
+  "datePublished": "2026-12-22",
+  "dateModified": "2026-12-22",
+  "description": "Drop-in PyTorch CausalSheafLayer(nn.Module) and symbolic-geometric causal world model core (CAUSAL-SHEAF-CORE) for 5-10 shot adaptation to new mechanisms and classes with 0.00e+00 anchor drift and SHA-256 verified immutable base weights.",
+  "license": "https://spdx.org/licenses/MIT",
+  "codeRepository": "https://github.com/grizlizora/causal-sheaf",
+  "issueTracker": "https://github.com/grizlizora/causal-sheaf/issues",
+  "url": "https://github.com/grizlizora/causal-sheaf",
+  "programmingLanguage": [
+    "Python"
+  ],
+  "runtimePlatform": [
+    "Python 3.10",
+    "Python 3.12",
+    "PyTorch 2.2+"
+  ],
+  "operatingSystem": [
+    "Linux",
+    "macOS",
+    "Windows"
+  ],
+  "softwareRequirements": [
+    "numpy>=1.26",
+    "torch>=2.2"
+  ],
+  "developmentStatus": "active",
+  "author": [
+    {
+      "@type": "Person",
+      "givenName": "Roman",
+      "identifier": "https://github.com/grizlizora"
+    }
+  ],
+  "keywords": [
+    "causal-inference",
+    "world-models",
+    "pytorch",
+    "continual-learning",
+    "few-shot-adaptation",
+    "zero-forgetting",
+    "nullspace-projection",
+    "conformal-prediction",
+    "geometric-algebra",
+    "active-inference"
+  ]
+}

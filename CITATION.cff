@@ -1,0 +1,32 @@
+cff-version: 1.2.0
+message: "If you use causal-sheaf (causal-wm) in research or software, please cite it using this metadata."
+title: "causal-sheaf (causal-wm): Drop-in PyTorch CausalSheafLayer & Causal World Model Core for 5-10 Shot Adaptation with Zero Anchor Drift"
+version: 0.1.0
+date-released: "2026-12-22"
+license: MIT
+type: software
+repository-code: "https://github.com/grizlizora/causal-sheaf"
+url: "https://github.com/grizlizora/causal-sheaf"
+authors:
+  - given-names: Roman
+    alias: grizlizora
+abstract: >-
+  causal-sheaf (package causal-wm) is a pure NumPy + PyTorch causal world model core
+  (CAUSAL-SHEAF-CORE) paired with a drop-in CausalSheafLayer(nn.Module) for 5-10 shot
+  adaptation to shifted mechanisms and unseen classes with 0.00e+00 anchor drift and
+  SHA-256 verified immutable base weights. It combines an adaptive novelty-growing
+  Multi-Prototype ImmuneRegimeGate, FP64 SVD/Tikhonov nullspace projection, Pearl
+  do(X_k) skew-symmetric causal bivector surgery, scale-free Mondrian Conformal ACI,
+  and 6 production-bound SymPy formal certificates, verified on real external CPU
+  benchmarks (Asia, Sachs, UCI Optical Split-Digits) and CAUSAL-GAUNTLET-5.
+keywords:
+  - causal-inference
+  - world-models
+  - pytorch
+  - continual-learning
+  - few-shot-adaptation
+  - zero-forgetting
+  - nullspace-projection
+  - conformal-prediction
+  - geometric-algebra
+  - active-inference

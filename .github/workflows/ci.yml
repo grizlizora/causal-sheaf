@@ -1,0 +1,66 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.os }} (Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        python-version: ["3.10", "3.12"]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          enable-cache: true
+
+      - name: Install dependencies
+        run: uv sync --dev --frozen
+
+      - name: Check file line budgets
+        run: |
+          uv run python -c "
+          from pathlib import Path
+          bad = [(str(p), len(p.read_text(encoding='utf-8').splitlines()), lim)
+                 for r, lim in [('src', 135), ('benchmarks', 135), ('tests', 150)]
+                 for p in sorted(Path(r).rglob('*.py')) if len(p.read_text(encoding='utf-8').splitlines()) > lim]
+          assert not bad, bad
+          print('Line budgets OK')
+          "
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Type check (mypy)
+        if: matrix.python-version == '3.12'
+        run: uv run mypy src tests benchmarks
+
+      - name: Tests & formal SymPy proofs (pytest)
+        run: uv run pytest -v
+
+      - name: Offline external CPU proof smoke
+        run: uv run python benchmarks/run_cpu_external_proof.py --offline --device cpu
+
+      - name: Smoke benchmark (zero-download Phase-1 + Phase-2)
+        run: uv run python benchmarks/run_cotrain_transformer.py --device cpu --fast --shots 8 --seeds 9001
+
+      - name: Build wheel & sdist
+        run: uv build

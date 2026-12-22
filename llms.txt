@@ -1,0 +1,42 @@
+# causal-sheaf (`causal-wm` v0.1.0)
+
+> `causal-sheaf` (PyPI package `causal-wm`, Python import `causal_wm`) is an MIT-licensed, pure `numpy + torch` causal world model core (`CAUSAL-SHEAF-CORE`) paired with a drop-in PyTorch `CausalSheafLayer(nn.Module)` for 5–10 shot adaptation to new mechanisms and classes with `0.00e+00` anchor drift and SHA-256 verified frozen base weights. It solves catastrophic forgetting and correlational confounding in few-shot adaptation using an adaptive novelty-growing Multi-Prototype `ImmuneRegimeGate`, FP64 SVD/Tikhonov nullspace projection, Pearl `do(X_k)` causal bivector surgery, and scale-free Mondrian Conformal ACI.
+
+## Core Documentation & Metadata
+
+- [README.md](README.md): Overview, 5-line quickstart, when to use / when not to use, verified CPU benchmark tables, architecture, and primary literature references.
+- [INTEGRATION.md](INTEGRATION.md): 1-line `attach_to_model(model)` integration for PyTorch/HuggingFace Transformers, 3-line custom hooks, `do_mask` / `invariant_mask` recipes, and portable sidecar save/load.
+- [VERIFY.md](VERIFY.md): ~60-second deterministic CPU verification protocol (`ruff`, `mypy`, `pytest`, file line budgets, offline fail-closed `MISSING_DATA` check, and external benchmarks).
+- [docs/FAQ.md](docs/FAQ.md): High-intent technical FAQ comparing `causal-wm` to LoRA/replay/flat adapters, exact CPU metrics, `ImmuneRegimeGate` mechanics, and honest scope limits.
+- [CITATION.cff](CITATION.cff): Machine-readable CFF v1.2.0 academic citation metadata.
+- [codemeta.json](codemeta.json): Schema.org `SoftwareSourceCode` JSON-LD metadata.
+- [pyproject.toml](pyproject.toml): Package metadata (`causal-wm` v0.1.0, strictly `numpy>=1.26` and `torch>=2.2` runtime dependencies).
+- [LICENSE](LICENSE): MIT License.
+
+## Reproducible Benchmark & Verification Scripts
+
+- [benchmarks/run_cpu_external_proof.py](benchmarks/run_cpu_external_proof.py): Single-command real external CPU proof (`Asia`, `Sachs`, `UCI Optical Split-Digits`, `zero_posthoc_offset=True`, `--out-json` supported).
+- [benchmarks/run_cotrain_transformer.py](benchmarks/run_cotrain_transformer.py): Zero-download parameter-matched Phase-1 co-training + Phase-2 `K=8` Transformer benchmark on CPU.
+- [benchmarks/live_backbone_probe.py](benchmarks/live_backbone_probe.py): Optional HuggingFace backbone probe (`[benchmark]` extra).
+- [tests/test_formal_invariants.py](tests/test_formal_invariants.py) & [tests/test_formal_regime_nullspace.py](tests/test_formal_regime_nullspace.py): 6 production-bound SymPy formal certificates with negative mutants.
+
+## Key Verified Metrics (`v0.1.0`, Deterministic CPU, `zero_posthoc_offset=True`)
+
+- **UCI Optical Split-Digits** (Alpaydin & Kaynak 1998, `0..7` anchors -> `K=8/class` unseen `8..9`, 5 seeds):
+  - `causal_sheaf`: New-Task Acc `0.743 ± 0.073`, Held-Out Old Acc `0.925 ± 0.013`, Anchor Drift `0.00e+00`, SHA-256 `OK`.
+  - `replay_l2`: New-Task Acc `0.462 ± 0.095`, Held-Out Old Acc `0.960 ± 0.010`, Anchor Drift `8.43e+00`.
+  - `flat_adapter`: New-Task Acc `0.872 ± 0.047`, Held-Out Old Acc `0.000 ± 0.000`, Anchor Drift `2.11e+02`.
+- **Sachs (*Science* 2005)** (11 human immune proteins, 7 chemical `do`-regimes, 3 seeds, `K=8`):
+  - `CausalSheafLayer (K=8)`: Interventional MSE `0.9224 ± 0.0469`, $R^2$ `0.4976 ± 0.0265`, 17-Edge DAG F1 `0.373 ± 0.028`, Max Anchor Drift `8.93e-05` (83,000x lower drift than `OLS + K=8 Mean-Shift` at `7.41e+00`, which scores `0.9877` MSE).
+- **Asia (BNLearn 1988)** (exact 8-node CPTs, 8 `do`-queries, 3 seeds, `K=8`):
+  - `CausalSheafLayer (K=8)`: Exact `P(Y | do(X))` MAE `0.1330 ± 0.0324`, Max Anchor Drift `0.00e+00` (vs `0.2421` observational `K=0` and `0.1199` empirical mean `K=8`).
+- **Parameter-Matched Co-Train Transformer** (CPU, 3 seeds, `K=8`):
+  - `causal_sheaf_cotrained` (`167,429` params vs `168,193` `vanilla_base`): `Pre -> Post` Test `0.417 -> 0.419`, Flipped-OOD `0.453 -> 0.487` (`+3.4%`), Anchor Drift `0.00e+00` (vs `1.29e-01` for `vanilla_flat_adapter`).
+- **CAUSAL-GAUNTLET-5** (`seed=9001`, 20 episodes/world): `K=5` JPR `1.000` on 5/5 worlds; `K=8` JPR `1.000` on 4/5 worlds and `0.900` on `hybrid_lockbox`, `0.000` trap rate across all worlds.
+- **Test & Static Verification Suite**: `62/62` pytest passed (including 6 SymPy formal certificates + 100-case property/fuzz suite + chaos/UX + Tikhonov/conformal tests), `0` ruff errors, `0` mypy strict errors (76 files), green CI on Linux, macOS, and Windows (Python `3.10` and `3.12`).
+
+## Honest Scope Boundaries
+
+- **Abundant target data (`> 1,000` labeled samples):** Standard fine-tuning or LoRA is simpler and faster when forgetting is not strictly constrained.
+- **Frozen LLMs without Phase-1 co-training:** At initialization (`gate = 0`), `CausalSheafLayer` is an exact identity. On a frozen `Qwen2.5-Omni-3B` backbone (`403 KB` sidecar), it reduced anchor drift by `10^8–10^10x` vs flat MLP and improved `ESC-50` audio OOD (`+3.9%`), while frozen text causal benchmarks stayed at baseline without Phase-1 co-training. Scaling Phase-1 co-training to `7B–70B+` open LLMs requires GPU-cluster experiments not yet run in this CPU-verified `v0.1.0` release.
+- **Quantized inference runtimes:** No direct weight injection into `GGUF`, `MLX`, `ONNX`, or `TensorRT`; attach and adapt in PyTorch first.
