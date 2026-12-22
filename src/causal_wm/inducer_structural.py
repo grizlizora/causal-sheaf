@@ -8,6 +8,7 @@ import math
 import numpy as np
 
 from causal_wm.contracts import EpisodeBatch, HypothesisSpec
+from causal_wm.version_space import conjunctive_version_space
 
 
 def propose_trap_candidates(batch: EpisodeBatch) -> list[HypothesisSpec]:
@@ -123,13 +124,10 @@ def propose_conjunctive_candidates(batch: EpisodeBatch) -> list[HypothesisSpec]:
     for i, j in itertools.combinations(non_y, 2):
         if i in exact_ind or j in exact_ind:
             continue
-        p_i, p_j = min(f[i] for f in pos), min(f[j] for f in pos)
-        n_i, n_j = [f[i] for f in neg if f[i] < p_i], [f[j] for f in neg if f[j] < p_j]
-        ti = 0.5 * (p_i + max(n_i)) if n_i else 0.5 * p_i
-        tj = 0.5 * (p_j + max(n_j)) if n_j else 0.5 * p_j
-        if all(f[i] > ti and f[j] > tj for f in pos) and all(not (f[i] > ti and f[j] > tj) for f in neg):
+        for k_idx, (ti, tj, meta) in enumerate(conjunctive_version_space(pos, neg, i, j)):
+            name = f"conj_{i}_{j}" if k_idx == 0 else f"conj_{i}_{j}_q{k_idx}"
             hyps.append(HypothesisSpec(
-                f"conj_{i}_{j}", "conjunctive_gate", (i, j), batch.target_slot, (ti, tj),
-                0.0, 2.0 * math.log(batch.n_slots + 1), metadata=(("free_params", 2.0),),
+                name, "conjunctive_gate", (i, j), batch.target_slot, (ti, tj),
+                0.0, 2.0 * math.log(batch.n_slots + 1), metadata=meta,
             ))
     return hyps

@@ -44,7 +44,8 @@ def pga_normalize(motor: torch.Tensor) -> torch.Tensor:
     unit = unit * torch.where(unit[..., 0] < 0.0, -1.0, 1.0).unsqueeze(-1)
     ident = torch.zeros_like(unit)
     ident[..., 0] = 1.0
-    return torch.where((norm < _EPS).unsqueeze(-1), ident, unit)
+    bad = (norm < _EPS) | (~torch.isfinite(m).all(dim=-1))
+    return torch.where(bad.unsqueeze(-1), ident, unit)
 
 
 def pga_motor_from_pose(

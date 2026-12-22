@@ -22,8 +22,13 @@ def simnorm(x: torch.Tensor, groups: int = 4) -> torch.Tensor:
 def effective_rank(slots: torch.Tensor) -> torch.Tensor:
     """Centered RankMe effective rank in FP32 (SimNorm-compatible): ~1.0 on collapsed, up to D on isotropic."""
     z = slots.reshape(-1, slots.shape[-1]).to(dtype=torch.float32)
+    if z.numel() == 0 or not bool(torch.isfinite(z).all()):
+        return torch.tensor(1.0, dtype=torch.float32, device=z.device)
     zc = z - z.mean(dim=0, keepdim=True)
-    svals = torch.linalg.svdvals(zc.cpu() if zc.device.type == "mps" else zc).to(device=z.device)
+    try:
+        svals = torch.linalg.svdvals(zc.cpu() if zc.device.type == "mps" else zc).to(device=z.device)
+    except RuntimeError:
+        return torch.tensor(1.0, dtype=torch.float32, device=z.device)
     total = svals.sum()
     if float(total.item()) < 1e-8:
         return torch.tensor(1.0, dtype=torch.float32, device=z.device)
@@ -105,10 +110,12 @@ class SlotConceptGrounder(nn.Module):
         h = hidden_states.to(dtype=self.key_proj.weight.dtype)
         k, v = self.key_proj(h), self.val_proj(h)  # [B, T, d_slot]
         gates = torch.tanh(self.slot_gate_proj(h))  # [B, T, N]
-        logits = torch.einsum("nd,btd->bnt", self.slot_queries, k) / math.sqrt(float(self.d_slot))
+        logits = torch.matmul(
+            self.slot_queries.float().unsqueeze(0), k.float().transpose(-1, -2)
+        ) / math.sqrt(float(self.d_slot))
         if causal_temporal:
             # Linear-time strictly causal pooling (<= t): zero future-token leakage, matches T=1 decode.
-            w = torch.exp(logits.to(dtype=torch.float32).clamp(-20.0, 20.0))  # [B, N, T]
+            w = torch.exp(logits.clamp(-20.0, 20.0))  # [B, N, T]
             if attention_mask is not None:
                 w = w * attention_mask.to(device=w.device, dtype=torch.float32).unsqueeze(1)
             denom = torch.cumsum(w, dim=-1).clamp_min(1e-8)
@@ -119,7 +126,7 @@ class SlotConceptGrounder(nn.Module):
                 pad = attention_mask.to(device=logits.device) == 0
                 logits = logits.masked_fill(pad.unsqueeze(1), -1e4)
             attn = torch.softmax(logits, dim=-1)
-            pooled_t = torch.einsum("bnt,btd->bnd", attn, v).unsqueeze(1)
+            pooled_t = torch.matmul(attn, v.float()).unsqueeze(1).to(dtype=v.dtype)
         per_step = v.unsqueeze(2) * self.slot_basis.view(1, 1, self.n_slots, self.d_slot)
         gated_q = gates.unsqueeze(-1) * self.slot_queries.view(1, 1, self.n_slots, self.d_slot)
         raw = per_step + gated_q + 0.25 * pooled_t

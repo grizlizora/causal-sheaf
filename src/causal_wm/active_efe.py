@@ -7,8 +7,9 @@ import numpy as np
 from causal_wm.causal_graph import do_surgery_probe_mask
 from causal_wm.conformal_aci import mse_optimal_e_clip
 from causal_wm.contracts import Action, HypothesisSpec, WorldState
-from causal_wm.mechanism_sim import posterior_weights, predict_transition
+from causal_wm.mechanism_sim import predict_transition
 from causal_wm.registry import GOVERNORS
+from causal_wm.version_space import solve_ess_beta
 
 _OBS_NOISE_SQ = 0.05  # Natural Gaussian observation variance floor for kernel MI in nats.
 
@@ -45,7 +46,7 @@ class CausalEfeProber:
         if len(hyps) <= 1:
             return 0.0, 0.0, 0.0
         n = len(state.features)
-        weights = posterior_weights(hyps)
+        weights = solve_ess_beta(np.array([h.log_posterior for h in hyps], dtype=np.float64))
         if action.kind == "do":
             biv_flux, sig_mask = do_surgery_probe_mask(hyps, n, action.target_slot, state.bivector)
             self.last_sig_mask, self.last_biv_flux = sig_mask, biv_flux
@@ -83,7 +84,7 @@ class CausalEfeProber:
         """Choose safest informative (state, do(action)) pair minimizing precision-scaled EFE."""
         if len(hyps) <= 1 or not probe_actions or not anchor_states:
             return None
-        w_all = posterior_weights(hyps)
+        w_all = solve_ess_beta(np.array([h.log_posterior for h in hyps], dtype=np.float64))
         hyps = tuple(h for h, w in zip(hyps, w_all, strict=True) if w >= 1e-3)
         if len(hyps) <= 1:
             return None

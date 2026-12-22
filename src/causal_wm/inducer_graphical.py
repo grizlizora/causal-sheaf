@@ -93,7 +93,10 @@ def propose_linear_confounded(batch: EpisodeBatch) -> list[HypothesisSpec]:
     if all(abs(float(v)) < 1e-6 or abs(float(v) - 1.0) < 1e-6 for v in y):
         return []
     non_y = [i for i in range(batch.n_slots) if i != batch.target_slot]
-    best_s = max(non_y, key=lambda i: abs(float(np.cov(x[:, i], y, ddof=0)[0, 1])))
+    best_s = max(
+        non_y,
+        key=lambda i: abs(float(np.cov(x[:, i], y, ddof=0)[0, 1])) / math.sqrt(float(np.var(x[:, i])) + 1e-12),
+    )
     vx = float(np.var(x[:, best_s])) + 1e-6
     w_obs = float(np.cov(x[:, best_s], y, ddof=0)[0, 1]) / vx
     slopes = (w_obs, -0.7 * w_obs, -0.4 * w_obs, 0.5 * w_obs, 0.0)

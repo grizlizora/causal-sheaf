@@ -39,7 +39,7 @@ class CausalSheafAgent:
         return self._hyps
 
     def _state_key(self, state: WorldState) -> tuple[tuple[float, ...], int]:
-        return (tuple(round(v, 1) for v in state.features), state.context)
+        return (tuple(round(v, 6) for v in state.features), state.context)
 
     def _compute_superposition_bivector(self) -> torch.Tensor | None:
         if not self._hyps or self._batch is None:

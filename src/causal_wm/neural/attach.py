@@ -1,7 +1,8 @@
-"""Universal 1-line PyTorch/HF model attachment + portable sidecar save/load (zero TUI bloat)."""
+"""Universal 1-line PyTorch/HF model attachment + portable sidecar save/load."""
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -10,61 +11,58 @@ import torch
 import torch.nn as nn
 from torch.utils.hooks import RemovableHandle
 
+from causal_wm.neural import discovery, interop
 from causal_wm.neural.checkpoint import extract_block_hidden, read_adapter_manifest, write_adapter_sidecar
 from causal_wm.neural.sheaf_layer import CausalSheafLayer, SheafLayerOutput
-
-_BLOCK_PATHS = (
-    "thinker.model.layers", "language_model.model.layers", "model.layers",
-    "transformer.h", "gpt_neox.layers", "encoder.layer", "encoder.layers", "layers",
-)
-
-
-def _get_attr(obj: Any, dotted: str) -> Any:
-    for part in dotted.split("."):
-        if (obj := getattr(obj, part, None)) is None:
-            return None
-    return obj
-
-
-def _discover_block_list(model: nn.Module) -> tuple[str, nn.ModuleList]:
-    for path in _BLOCK_PATHS:
-        if isinstance((cand := _get_attr(model, path)), nn.ModuleList) and len(cand) > 0:
-            return path, cand
-    cands = [(n, m) for n, m in model.named_modules() if isinstance(m, nn.ModuleList) and len(m) > 0]
-    if not cands:
-        raise ValueError("Could not auto-discover a Transformer nn.ModuleList; attach manually via hook.")
-    return max(cands, key=lambda pair: len(pair[1]))
-
-
-def _infer_d_model(model: nn.Module, target_block: nn.Module) -> int:
-    cfg = getattr(model, "config", None)
-    for sub in ("thinker_config.text_config", "thinker_config", "text_config", ""):
-        node = _get_attr(cfg, sub) if (cfg is not None and sub) else cfg
-        for key in ("hidden_size", "n_embd", "d_model"):
-            if isinstance((val := getattr(node, key, None) if node is not None else None), int) and val > 0:
-                return val
-    for mod in target_block.modules():
-        if isinstance(mod, nn.LayerNorm) and len(mod.normalized_shape) == 1:
-            return int(mod.normalized_shape[0])
-        if isinstance(mod, nn.Linear):
-            return int(mod.in_features)
-    raise ValueError("Could not infer d_model from model.config or target block; pass d_model=... explicitly.")
 
 
 @dataclass
 class AttachedSheafHandle:
-    """Live attachment handle returned by attach_to_model() with .detach() & .save()."""
+    """Live attachment handle returned by attach_to_model() with interop helpers."""
+
     model: nn.Module
     sheaf: CausalSheafLayer
     block_path: str
     block_index: int
     hook_handle: RemovableHandle
     last_output: SheafLayerOutput | None = None
+    do_mask: torch.Tensor | None = None
+    invariant_mask: torch.Tensor | None = None
 
+    @property
+    def layer_path(self) -> str: return f"{self.block_path}.{self.block_index}"
+
+    @property
+    def target_block(self) -> nn.Module:
+        blocks = discovery.get_nested_attr(self.model, self.block_path)
+        if not isinstance(blocks, nn.ModuleList):
+            raise ValueError(f"Expected nn.ModuleList at '{self.block_path}' on target model.")
+        return blocks[self.block_index]
+
+    def __enter__(self) -> AttachedSheafHandle: return self
+    def __exit__(self, *_a: Any) -> None: self.detach()
     def detach(self) -> None: self.hook_handle.remove()
-
     def save(self, adapter_dir: str | Path) -> Path:
         return write_adapter_sidecar(self.sheaf, self.block_path, self.block_index, adapter_dir)
+    def verify_integrity(self) -> bool: return bool(self.sheaf.transition.verify_base_integrity())
+    def monitor_parameters(self) -> list[nn.Parameter]: return interop.ordered_monitor_parameters(self.sheaf)
+    def runtime_telemetry(self) -> dict[str, float | int | bool]:
+        return interop.sheaf_runtime_telemetry(self.sheaf, self.last_output)
+    def gnco_param_policy(self, freeze_phase2: bool = True) -> dict[str, dict[str, Any]]:
+        return interop.sheaf_gnco_param_policy(self.sheaf, freeze_phase2)
+    def snapshot_state(self) -> dict[str, Any]: return interop.snapshot_adapt_state(self.sheaf)
+    def restore_state(self, snap: dict[str, Any]) -> None: interop.restore_adapt_state(self.sheaf, snap)
+
+    def trainable_parameters(
+        self, include_backbone: bool = False, freeze_phase2: bool = True, init_gate: float | None = None
+    ) -> list[nn.Parameter]:
+        return interop.collect_trainable_parameters(
+            self.model, self.sheaf, include_backbone, freeze_phase2, init_gate)
+
+    def collect_post_adapt_activations(
+        self, forward_fn: Callable[[Any], Any], inputs_list: Sequence[Any], last_token_only: bool = False
+    ) -> torch.Tensor:
+        return interop.collect_block_activations(self.target_block, forward_fn, inputs_list, last_token_only)
 
 
 def _register_hook(
@@ -84,9 +82,11 @@ def _register_hook(
             sheaf.train(model.training)
         if sheaf.gate.device != h.device or (h.is_floating_point() and sheaf.gate.dtype != h.dtype):
             sheaf.to(device=h.device, dtype=h.dtype)
-        out = sheaf(h)
-        if box[0] is not None:
-            box[0].last_output = out
+        h_ref = box[0]
+        dm, im = (None, None) if h_ref is None else (h_ref.do_mask, h_ref.invariant_mask)
+        out = sheaf(h, do_mask=dm, invariant_mask=im)
+        if h_ref is not None:
+            h_ref.last_output = out
         if kind != "model_output":
             return out.hidden_states if kind == "tensor" else (out.hidden_states, *output[1:])
         output.last_hidden_state = out.hidden_states
@@ -102,9 +102,9 @@ def attach_to_model(
     model: nn.Module, layer_idx: int | None = None, freeze_base: bool = True, **sheaf_kwargs: Any
 ) -> AttachedSheafHandle:
     """Attach CausalSheafLayer to any PyTorch/HF Transformer in 1 line (exact identity at gate=0)."""
-    block_path, blocks = _discover_block_list(model)
+    block_path, blocks = discovery.discover_block_list(model)
     idx = (len(blocks) // 2) if layer_idx is None else (layer_idx % len(blocks))
-    d_model = int(sheaf_kwargs.pop("d_model", _infer_d_model(model, blocks[idx])))
+    d_model = int(sheaf_kwargs.pop("d_model", discovery.infer_d_model(model, blocks[idx])))
     fp = next(blocks[idx].parameters(), None)
     dev = fp.device if fp is not None else torch.device("cpu")
     dt = fp.dtype if (fp is not None and fp.is_floating_point()) else torch.float32
@@ -121,7 +121,7 @@ def load_augmented_model(
 ) -> AttachedSheafHandle:
     """Reload portable sidecar adapter onto `model` and verify base_sha256 & d_model integrity."""
     manifest = read_adapter_manifest(adapter_dir)
-    blocks = _get_attr(model, manifest["block_path"])
+    blocks = discovery.get_nested_attr(model, manifest["block_path"])
     if not isinstance(blocks, nn.ModuleList):
         raise ValueError(f"Expected nn.ModuleList at '{manifest['block_path']}' on target model.")
     idx = int(manifest["block_index"])

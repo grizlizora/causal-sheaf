@@ -3,7 +3,7 @@
   "@type": "SoftwareSourceCode",
   "name": "causal-sheaf",
   "alternateName": "causal-wm",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "datePublished": "2026-12-22",
   "dateModified": "2026-12-22",
   "description": "Drop-in PyTorch CausalSheafLayer(nn.Module) and symbolic-geometric causal world model core (CAUSAL-SHEAF-CORE) for 5-10 shot adaptation to new mechanisms and classes with 0.00e+00 anchor drift and SHA-256 verified immutable base weights.",

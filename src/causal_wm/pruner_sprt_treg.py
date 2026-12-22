@@ -41,23 +41,20 @@ class SprtTregPruner:
 
     def __init__(self, alpha: float = 0.05, beta: float = 0.05, allostatic_gamma: float = 0.7) -> None:
         self._tau_del, self._tau_keep = math.log((1.0 - beta) / alpha), math.log(beta / (1.0 - alpha))
-        self._gamma = allostatic_gamma
+        self._gamma, self._conformal = allostatic_gamma, ScaleFreeConformalMonitor()
         self._llr: dict[str, float] = {}
         self._ctx_errors: dict[int, list[tuple[int, int]]] = {}
         self._kappa: dict[int, float] = {}
-        self._conformal = ScaleFreeConformalMonitor()
         self.early_accepted: set[str] = set()
 
     @property
-    def shift_alarms(self) -> dict[int, float]:
-        return dict(self._kappa)
+    def shift_alarms(self) -> dict[int, float]: return dict(self._kappa)
 
     def seed_from_support(self, hyps: tuple[HypothesisSpec, ...], support: tuple[Transition, ...]) -> None:
         """Seed per-slot conformal baseline & (context, is_error) history; reset SPRT state."""
         self._ctx_errors, self._kappa = {}, {}
         self._llr.clear(); self.early_accepted.clear(); self._conformal.reset()  # noqa: E702
-        if not hyps:
-            return
+        if not hyps: return  # noqa: E701
         slot_errs: dict[int, list[tuple[int, float]]] = {}
         slot_scales: dict[int, float] = {}
         for tr in support:
@@ -70,25 +67,31 @@ class SprtTregPruner:
             thr = self._conformal.threshold(s)
             self._ctx_errors[s] = [(ctx, int(e > thr)) for ctx, e in pairs]
 
+    def _struct_key(self, h: HypothesisSpec) -> tuple[str, tuple[int, ...], str]:
+        return (h.rule_kind, h.parents, "" if h.rule_kind == "conjunctive_gate" else h.hyp_id)
+
     def is_early_accepted(self, hyps: tuple[HypothesisSpec, ...]) -> bool:
-        """Return True when top hypothesis is SPRT-accepted with no close competitor."""
-        return bool(hyps) and hyps[0].hyp_id in self.early_accepted and (
-            len(hyps) == 1 or (hyps[0].log_posterior - hyps[1].log_posterior) >= self._tau_del
-        )
+        """Return True when top hypothesis is SPRT-accepted with no close structural competitor."""
+        if not hyps or hyps[0].hyp_id not in self.early_accepted: return False  # noqa: E701
+        top_k = self._struct_key(hyps[0])
+        comp = [h for h in hyps[1:] if self._struct_key(h) != top_k]
+        return (not comp) or (hyps[0].log_posterior - comp[0].log_posterior) >= self._tau_del
 
     def prune_with_probe(
         self, hyps: tuple[HypothesisSpec, ...], probe_tr: Transition
     ) -> tuple[HypothesisSpec, ...]:
         """Apply Wald SPRT log-Bayes factor update with deletion & early-accept bounds."""
-        if len(hyps) <= 1:
-            return hyps
+        if len(hyps) <= 1: return hyps  # noqa: E701
         obs, weights = np.array(probe_tr.next_state.features, dtype=np.float64), posterior_weights(hyps)
-        errs = [
-            float(np.sum((np.array(predict_transition(h, probe_tr.state, probe_tr.action)[0]) - obs) ** 2))
-            for h in hyps
-        ]
-        act_errs = sorted(e for e, w in zip(errs, weights, strict=True) if w >= 1e-3) or sorted(errs)
-        best_err, second_err = act_errs[0], (act_errs[1] if len(act_errs) > 1 else sorted(errs)[1])
+        errs = [float(np.sum((np.array(predict_transition(h, probe_tr.state, probe_tr.action)[0]) - obs) ** 2))
+                for h in hyps]
+        best_i = int(np.argmin(errs))
+        best_err, best_k = errs[best_i], self._struct_key(hyps[best_i])
+        comp_e = sorted(e for h, e, w in zip(hyps, errs, weights, strict=True)
+                        if self._struct_key(h) != best_k and w >= 1e-3)
+        if not comp_e:
+            comp_e = sorted(e for h, e in zip(hyps, errs, strict=True) if self._struct_key(h) != best_k)
+        second_err = comp_e[0] if comp_e else sorted(errs)[1]
         survivors: list[HypothesisSpec] = []
         for h, err in zip(hyps, errs, strict=True):
             total = self._llr.get(h.hyp_id, 0.0) + 10.0 * (
@@ -106,8 +109,7 @@ class SprtTregPruner:
         inducer: _SurgicalInducer | None = None, use_treg_reinduction: bool = True,
     ) -> tuple[HypothesisSpec, ...]:
         """Update scale-free conformal alarm kappa_j; trigger surgical re-induction via kappa & MI."""
-        if not hyps:
-            return hyps
+        if not hyps: return hyps  # noqa: E701
         slot, ctx = tr.action.target_slot, tr.state.context
         pred_val = predict_transition(hyps[0], tr.state, tr.action)[0][slot]
         if slot < len(tr.next_state.slots):
@@ -126,6 +128,7 @@ class SprtTregPruner:
             return hyps
         cur, errs_s = tuple(_maybe_cap_delta(h, tr, slot) for h in hyps), self._ctx_errors[slot]
         mi_b = 0.15 / max(1.0, math.log(len(errs_s) + 1.0))
-        if kappa_val > 1.0 and binary_context_mi(errs_s) > mi_b and inducer is not None:
+        if is_err and kappa_val > 1.0 and binary_context_mi(errs_s) > mi_b and inducer is not None:
+            self._kappa[slot] = 0.0
             return inducer.surgical_reinduce_node(cur, slot, ctx, tr)
         return cur

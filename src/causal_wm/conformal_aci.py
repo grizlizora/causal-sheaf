@@ -100,6 +100,8 @@ class ScaleFreeConformalMonitor:
     def update(self, slot: int, res_v: float, propensity: float = 1.0) -> tuple[bool, float]:
         """Score online residual via conformal threshold & update alpha_t with HT-ACI."""
         val = float(res_v)
+        if not math.isfinite(val):
+            return True, 0.0
         thr = self.threshold(slot)
         is_err = val > thr
         mu0, sig0 = self._mu0.get(slot, 0.0), self._sig0.get(slot, 0.0)

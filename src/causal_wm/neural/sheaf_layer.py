@@ -52,17 +52,18 @@ class CausalSheafLayer(nn.Module):
         self.biv_q, self.biv_k = nn.Linear(d_slot, d_slot, bias=False), nn.Linear(d_slot, d_slot, bias=False)
         self.var_head, self.fail_head = nn.Linear(d_slot, 1), nn.Linear(d_slot, 1)
         self.out_proj, self.gate = nn.Linear(d_slot, d_model), nn.Parameter(torch.zeros(1, dtype=torch.float32))
+        self.out_fa, self.out_fb, self.out_fbias = bt.init_out_fast(d_model, d_slot, fast_rank)
         self.synthesizer, self._last_adapt_idx = LatentConfounderSynthesizer(), None
 
     def get_extra_state(self) -> dict[str, Any]:
         return {"idx": None if self._last_adapt_idx is None else self._last_adapt_idx.detach().cpu()}
-
     def set_extra_state(self, state: dict[str, Any]) -> None:
-        if isinstance(state, dict) and state.get("idx") is not None:
-            self._last_adapt_idx = state["idx"].detach().clone()
-
+        if isinstance(state, dict) and "idx" in state:
+            self._last_adapt_idx = None if state["idx"] is None else state["idx"].detach().clone()
+    def gnco_param_policy(self, freeze_phase2: bool = True) -> dict[str, dict[str, Any]]:
+        from causal_wm.neural.interop_state import sheaf_gnco_param_policy
+        return sheaf_gnco_param_policy(self, freeze_phase2=freeze_phase2)
     def save_checkpoint(self, path: str | Path) -> Path: return ckpt.save_sheaf_checkpoint(self, path)
-
     @classmethod
     def from_checkpoint(cls, path: str | Path, map_location: str | torch.device = "cpu") -> CausalSheafLayer:
         return ckpt.load_sheaf_checkpoint(cls, path, map_location=map_location)  # type: ignore[no-any-return]
@@ -73,14 +74,13 @@ class CausalSheafLayer(nn.Module):
         invariant_mask: torch.Tensor | None = None, causal_temporal: bool = True,
         attention_mask: torch.Tensor | None = None, compute_losses: bool | None = None,
     ) -> SheafLayerOutput:
-        sq2 = hidden_states.ndim == 2
-        h3 = hidden_states.unsqueeze(1) if sq2 else hidden_states
+        sq2 = hidden_states.ndim == 2; h3 = hidden_states.unsqueeze(1) if sq2 else hidden_states  # noqa: E702
         slots = self.grounder(h3, causal_temporal=causal_temporal, attention_mask=attention_mask)
         do_loss, zero = (self.training if compute_losses is None else compute_losses), h3.new_zeros(())
         ac_loss = anti_collapse_loss(slots) if do_loss else zero
-        cyc = zero
-        if do_loss and self.use_cycle_loss:
-            cyc = cb.cycle_consistency_loss(h3, slots, self.ungrounder, self.grounder)
+        cyc = zero if not (do_loss and self.use_cycle_loss) else cb.cycle_consistency_loss(
+            h3, slots, self.ungrounder, self.grounder
+        )
         tok_sal = self.grounder.causal_token_saliency(h3)
         if causal_temporal and slot_saliency is None:
             idx_t = torch.topk(tok_sal, k=min(self.router.k_max, self.n_slots), dim=-1).indices
@@ -102,9 +102,9 @@ class CausalSheafLayer(nn.Module):
         p_d, p_n = bt.pool_coupled_residual(
             tok_sal, active, coupled, epist_t, m_t, idx_t, self.n_slots, invariant_mask
         )
-        dh = self.gate * self.out_proj(p_d.to(dtype=self.out_proj.weight.dtype))
-        fp = torch.sigmoid(self.fail_head(p_n.to(dtype=self.fail_head.weight.dtype)))
-        oh = (h3 + dh.to(dtype=h3.dtype)).squeeze(1) if sq2 else (h3 + dh.to(dtype=h3.dtype))
+        dh = bt.project_output_delta(self, p_d, gx)
+        fp = torch.sigmoid(self.fail_head(p_n.to(self.fail_head.weight)))
+        oh = (h3 + dh.to(h3)).squeeze(1) if sq2 else (h3 + dh.to(h3))
         return SheafLayerOutput(oh, biv_l, ep_l, fp, a_idx, n_spawn, ac_loss, cyc)
 
     def predict_next_slots(
@@ -118,9 +118,8 @@ class CausalSheafLayer(nn.Module):
             active = slots[:, :, cur_idx, :]
         else:
             active, cur_idx, _ = self.router(slots, self.grounder.slot_saliency(h3, slots))
-        pred: torch.Tensor = self.transition(
-            cb.concat_action_to_slots(active, action_emb, self.action_dim), bt.gate_features(self, h3, action_emb)
-        )
+        tx = cb.concat_action_to_slots(active, action_emb, self.action_dim)
+        pred: torch.Tensor = self.transition(tx, bt.gate_features(self, h3, action_emb))
         if self.synth_enabled and self.synthesizer.spawned_count > 0 and observed_residual is not None:
             corr = self.synthesizer.predict_correction(observed_residual, observed_slot, cur_idx)
             return pred + (corr.unsqueeze(1) if corr.ndim == 3 and pred.ndim == 4 else corr)
@@ -131,5 +130,5 @@ class CausalSheafLayer(nn.Module):
         anchor_h: torch.Tensor | None = None, anchor_a: torch.Tensor | None = None,
         steps: int = 30, anchor_tol: float = 1e-4, mode: str = "slot",
     ) -> dict[str, float | int | bool]:
-        args = (self, support_h, support_a, next_h, anchor_h, anchor_a, steps, anchor_tol, mode)
-        return ckpt.run_sheaf_few_shot(*args)
+        a = (self, support_h, support_a, next_h, anchor_h, anchor_a, steps, anchor_tol, mode)
+        return ckpt.run_sheaf_few_shot(*a)

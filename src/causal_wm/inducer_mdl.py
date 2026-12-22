@@ -14,6 +14,7 @@ from causal_wm.hopfield_memory import ModernHopfieldMemory
 from causal_wm.inducer_graphical import propose_linear_confounded, propose_markov_dag_candidates
 from causal_wm.mechanism_sim import posterior_weights, predict_transition
 from causal_wm.registry import INDUCERS
+from causal_wm.version_space import refine_conjunctive_with_probe, sheaf_quorum_fuse
 
 _SIGMA_FLOOR = 1e-2  # Empirical MLE noise variance floor for unified-pool MDL in nats.
 
@@ -23,14 +24,12 @@ class MdlSuperpositionInducer:
     """Unified Bayesian MDL (nats) superposition + Hopfield prior + surgical re-induction."""
 
     def __init__(self, max_hyps: int = 32) -> None:
-        self._max_hyps = max_hyps
-        self.memory = ModernHopfieldMemory()
+        self._max_hyps, self.memory = max_hyps, ModernHopfieldMemory()
         self._probe_xy: dict[int, list[tuple[float, float]]] = {}
         self.surgical_reinductions: int = 0
 
     def _score_mdl(self, hyps: list[HypothesisSpec], data: tuple[Transition, ...]) -> tuple[HypothesisSpec, ...]:
-        if not hyps:
-            return ()
+        if not hyps: return ()  # noqa: E701
         k, sses, hop_priors = max(len(data), 1), [], []
         mem_cache = [self.memory.retrieve(tr.state, tr.action) for tr in data]
         for h in hyps:
@@ -72,13 +71,12 @@ class MdlSuperpositionInducer:
     ) -> tuple[HypothesisSpec, ...]:
         """Bayesian precision-weighted slope update & MDL log-likelihood update from do() probe."""
         self.memory.store((probe_tr,))
-        if not hyps:
-            return hyps
-        obs = np.array(probe_tr.next_state.features, dtype=np.float64)
-        act_s, act_v = probe_tr.action.target_slot, probe_tr.action.value
+        if not hyps: return hyps  # noqa: E701
+        st, ns, act = probe_tr.state, probe_tr.next_state, probe_tr.action
+        obs, act_s, act_v = np.array(ns.features, dtype=np.float64), act.target_slot, act.value
         if abs(act_v) > 1e-6:
             for ts in {h.target_slot for h in hyps if h.rule_kind == "linear_causal" and act_s == h.parents[0]}:
-                self._probe_xy.setdefault(act_s, []).append((act_v, probe_tr.next_state.features[ts]))
+                self._probe_xy.setdefault(act_s, []).append((act_v, ns.features[ts]))
         updated: list[HypothesisSpec] = []
         for h in hyps:
             cand = h
@@ -88,9 +86,10 @@ class MdlSuperpositionInducer:
                 den = 1e-3 + 50.0 * sum(x * x for x, _ in pts)
                 cand = replace(h, params=(num / den, h.params[1]))
             elif h.rule_kind == "markov_dag" and abs(act_v) > 1e-6:
-                f0, f1 = probe_tr.state.features, probe_tr.next_state.features
-                cand = update_markov_edge_gain(h, act_s, act_v, f0, f1)
-            pf = np.array(predict_transition(cand, probe_tr.state, probe_tr.action)[0], dtype=np.float64)
+                cand = update_markov_edge_gain(h, act_s, act_v, st.features, ns.features)
+            elif h.rule_kind == "conjunctive_gate":
+                cand = refine_conjunctive_with_probe(cand, probe_tr)
+            pf = np.array(predict_transition(cand, st, probe_tr.action)[0], dtype=np.float64)
             sse = float(np.sum((pf - obs) ** 2))
             updated.append(replace(cand, log_posterior=cand.log_posterior - 0.5 * sse / 0.02))
         return tuple(sorted(updated, key=lambda item: item.log_posterior, reverse=True)[: self._max_hyps])
@@ -107,8 +106,7 @@ class MdlSuperpositionInducer:
         out: list[HypothesisSpec] = []
         for h in hyps:
             if h.rule_kind != "delta_actuator":
-                out.append(h)
-                continue
+                out.append(h); continue  # noqa: E702
             gates, mods = dict(h.context_gates), dict(h.context_mods)
             gates[(slot, ctx)], mods[(slot, ctx)] = 0.0, w_new
             gates.setdefault((slot, 0), 1.0)
@@ -127,7 +125,11 @@ class MdlSuperpositionInducer:
         if not hyps:
             return float(mem[0][t_slot].item()) if mem is not None else 0.0
         preds = np.array([predict_transition(h, state, act)[0][t_slot] for h in hyps], dtype=np.float64)
-        post_val = float(np.dot(posterior_weights(hyps), preds))
-        if mem is not None and len(hyps) > 1 and float(np.var(preds)) > 0.5:
-            return (1.0 - 0.05 * mem[1]) * post_val + 0.05 * mem[1] * float(mem[0][t_slot].item())
+        w = posterior_weights(hyps)
+        act_m = w >= 1e-3
+        p_use, w_use = (preds[act_m], w[act_m]) if bool(act_m.any()) else (preds, w)
+        post_val, _, q_ok = sheaf_quorum_fuse(p_use, w_use)
+        if mem is not None and len(p_use) > 1 and (not q_ok or float(np.var(p_use)) > 0.5):
+            a = (0.15 if not q_ok else 0.05) * mem[1]
+            return (1.0 - a) * post_val + a * float(mem[0][t_slot].item())
         return post_val

@@ -22,9 +22,8 @@ class CycleUngrounder(nn.Module):
     def forward(self, slots: torch.Tensor) -> torch.Tensor:
         """Decode [B, T, N, d_slot] -> [B, T, D] without materializing [B, T, N, D] (500x smaller)."""
         in_dtype = slots.dtype
-        w_eff = self.slot_mix.unsqueeze(-1) * self.slot_proj.weight.unsqueeze(0)  # [N, D, d_slot]
-        s = slots if slots.dtype == w_eff.dtype else slots.to(dtype=w_eff.dtype)
-        out: torch.Tensor = torch.einsum("btnd,nod->bto", s, w_eff) + self.bias
+        w_eff = self.slot_mix.float().unsqueeze(-1) * self.slot_proj.weight.float().unsqueeze(0)
+        out: torch.Tensor = torch.einsum("btnd,nod->bto", slots.float(), w_eff) + self.bias.float()
         return out.to(dtype=in_dtype)
 
 
@@ -75,7 +74,8 @@ def detect_invariant_mask(residuals: torch.Tensor, tol_scale: float = 0.35) -> t
         rms = torch.sqrt((r ** 2).mean(dim=(0, 1, -1)))
     else:
         raise ValueError(f"Expected 2D/3D/4D residuals, got {tuple(r.shape)}")
-    ref = float(rms.mean().item())
+    med = float(torch.quantile(rms, 0.5).item())
+    ref = med if med >= 1e-6 else float(rms.mean().item())
     if ref < 1e-6:
         return torch.ones_like(rms)
     return (rms <= tol_scale * ref).to(dtype=torch.float32)

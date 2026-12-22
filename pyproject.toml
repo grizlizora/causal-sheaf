@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "causal-wm"
-version = "0.1.0"
+version = "0.1.1"
 description = "Drop-in PyTorch CausalSheafLayer & causal world model core for 5-10 shot adaptation with zero anchor drift."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -43,6 +43,9 @@ benchmark = [
     "transformers>=4.51",
     "accelerate>=1.0",
     "safetensors>=0.4",
+]
+ndif = [
+    "nnsight>=0.8.4",
 ]
 
 [dependency-groups]

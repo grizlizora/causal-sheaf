@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use causal-sheaf (causal-wm) in research or software, please cite it using this metadata."
 title: "causal-sheaf (causal-wm): Drop-in PyTorch CausalSheafLayer & Causal World Model Core for 5-10 Shot Adaptation with Zero Anchor Drift"
-version: 0.1.0
+version: 0.1.1
 date-released: "2026-12-22"
 license: MIT
 type: software

@@ -31,7 +31,7 @@ class TropicalGovernorPlanner:
         self.slot_potentials = None
 
     def _anchor_key(self, state: WorldState, act: Action) -> tuple[tuple[float, ...], int, int, float]:
-        return (tuple(round(v, 1) for v in state.features), state.context, act.target_slot, round(act.value, 1))
+        return (tuple(round(v, 6) for v in state.features), state.context, act.target_slot, round(act.value, 6))
 
     def _slot_tropical_priors(self, state: WorldState, slot: int) -> tuple[float, float]:
         """Read BOTH ObjectSlotState.tropical_potential[0] (phi_goal) & [1] (phi_fail)."""

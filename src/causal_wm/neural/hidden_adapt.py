@@ -11,23 +11,22 @@ import torch.nn.functional as F
 import causal_wm.neural.bivector_transport as bt
 import causal_wm.neural.cycle_bridge as cb
 from causal_wm.neural.checkpoint import nullspace_basis
+from causal_wm.neural.equilibration import surgical_row_repair
 
 
 def _project_rows(mat: torch.Tensor, v_row: torch.Tensor | None) -> torch.Tensor:
-    if v_row is None:
-        return mat
-    proj = (mat.to(dtype=torch.float32) @ v_row.T) @ v_row
-    return (mat.to(dtype=torch.float32) - proj).to(dtype=mat.dtype)
+    if v_row is None: return mat  # noqa: E701
+    m32 = mat.to(dtype=torch.float32)
+    return (m32 - (m32 @ v_row.T) @ v_row).to(dtype=mat.dtype)
 
 
 def _rollback_result(
-    layer: Any, snaps: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+    layer: Any, all_ps: tuple[torch.Tensor, ...], snaps: tuple[torch.Tensor, ...],
     gate_snap: dict[str, torch.Tensor], loss_before: float,
 ) -> dict[str, float | int | bool]:
     tr = layer.transition
-    tr.fast_a.copy_(snaps[0])
-    tr.fast_b.copy_(snaps[1])
-    tr.fast_bias.copy_(snaps[2])
+    for p, s in zip(all_ps, snaps, strict=True):
+        p.copy_(s)
     tr.regime_gate.restore(gate_snap)
     return {
         "loss_before": loss_before, "loss_after": loss_before, "anchor_drift": 0.0,
@@ -40,25 +39,26 @@ def run_hidden_few_shot(
     layer: Any, s_h: torch.Tensor, support_a: torch.Tensor | None, n_h: torch.Tensor,
     a3: torch.Tensor | None, anchor_a: torch.Tensor | None, steps: int, anchor_tol: float,
 ) -> dict[str, float | int | bool]:
-    """Adapt CoW fast weights on 3D hidden MSE via CoWFastLinear.regime_gate (OOD) or P_perp."""
+    """Adapt CoW + out_fast weights on 3D hidden MSE via ImmuneRegimeGate (OOD) or P_perp."""
     tr = layer.transition
-    fa, fb, fbias = tr.fast_a, tr.fast_b, tr.fast_bias
-    snaps = (fa.detach().clone(), fb.detach().clone(), fbias.detach().clone())
-    orig_req = (fa.requires_grad, fb.requires_grad, fbias.requires_grad)
-    gate_snap = tr.regime_gate.snapshot()
-    d_in = int(fa.shape[-1])
-
+    all_ps: tuple[torch.Tensor, ...] = (
+        tr.fast_a, tr.fast_b, tr.fast_bias, layer.out_fa, layer.out_fb, layer.out_fbias,
+    )
+    snaps = tuple(p.detach().clone() for p in all_ps)
+    orig_req = tuple(p.requires_grad for p in all_ps)
+    gate_snap, d_in = tr.regime_gate.snapshot(), int(tr.fast_a.shape[-1])
     with torch.no_grad():
         pred0 = layer(s_h, action_emb=support_a, compute_losses=False).hidden_states[:, -1].float()
         loss_before = float(F.mse_loss(pred0, n_h[:, -1].float()).item())
+        if float(layer.gate.detach().abs().max().item()) == 0.0:
+            return _rollback_result(layer, all_ps, snaps, gate_snap, loss_before)
         anc_before: torch.Tensor | None = None
         v_row: torch.Tensor | None = None
+        a_tx: torch.Tensor | None = None
         gate_active = False
-        if a3 is None:
-            tr.regime_gate.active.fill_(False)
+        if a3 is None: tr.regime_gate.active.fill_(False)  # noqa: E701
         else:
-            anc_out = layer(a3, action_emb=anchor_a, compute_losses=False).hidden_states
-            anc_before = anc_out.detach().clone()
+            anc_before = layer(a3, action_emb=anchor_a, compute_losses=False).hidden_states.detach().clone()
             a_v = bt.gate_features(layer, a3, anchor_a).reshape(-1, d_in)
             s_v = bt.gate_features(layer, s_h, support_a).reshape(-1, d_in)
             gate_active = tr.regime_gate.fit_self_boundary(a_v, s_v)
@@ -67,11 +67,12 @@ def run_hidden_few_shot(
                 v64 = nullspace_basis(a_tx, ridge=1e-4)
                 if v64 is not None:
                     max_keep = max(1, d_in - max(8, d_in // 4))
-                    v_row = v64[: min(v64.shape[0], max_keep)].to(device=fa.device, dtype=torch.float32)
+                    v_row = v64[: min(v64.shape[0], max_keep)].to(device=tr.fast_a.device, dtype=torch.float32)
 
     target_last = n_h[:, -1].detach().float()
-    live_ps = [fa, fb, fbias] if gate_active else [fa]
-    low_prec = fa.dtype in (torch.bfloat16, torch.float16)
+    live_ps = list(all_ps) if gate_active else [tr.fast_a]
+    reg_ps = (tr.fast_a, tr.fast_b, layer.out_fa, layer.out_fb) if gate_active else (tr.fast_a,)
+    low_prec = tr.fast_a.dtype in (torch.bfloat16, torch.float16)
     lr = 5e-2 if gate_active else 0.25
     with torch.enable_grad():
         for p in live_ps:
@@ -87,7 +88,7 @@ def run_hidden_few_shot(
                 p.grad = None
             opt.zero_grad()
             pred = layer(s_h, action_emb=support_a, compute_losses=False).hidden_states[:, -1].float()
-            reg = fa.float().pow(2).mean() + (fb.float().pow(2).mean() if gate_active else 0.0)
+            reg = sum(p.float().pow(2).mean() for p in reg_ps)
             torch.autograd.backward(F.mse_loss(pred, target_last) + 1e-4 * reg)
             if low_prec:
                 for p, m in zip(live_ps, opt_ps, strict=True):
@@ -101,28 +102,31 @@ def run_hidden_few_shot(
                     for p, m in zip(live_ps, opt_ps, strict=True):
                         p.copy_(m.to(dtype=p.dtype))
 
-    for p, req in zip((fa, fb, fbias), orig_req, strict=True):
-        p.requires_grad_(req)
-
+    for p, req in zip(all_ps, orig_req, strict=True): p.requires_grad_(req)  # noqa: E701
     with torch.no_grad():
         drift = 0.0
         if a3 is not None and anc_before is not None:
             anc_after = layer(a3, action_emb=anchor_a, compute_losses=False).hidden_states
             drift = float((anc_after - anc_before).abs().max().item())
-            if not gate_active and drift > anchor_tol and math.isfinite(drift) and drift > 0.0:
-                alpha = 0.9 * anchor_tol / drift
-                fa.copy_(snaps[0] + alpha * (fa.detach() - snaps[0]))
-                anc_after = layer(a3, action_emb=anchor_a, compute_losses=False).hidden_states
-                drift = float((anc_after - anc_before).abs().max().item())
+            if not gate_active and drift > anchor_tol > 0.0 and math.isfinite(drift):
+                def _anc_drift() -> float:
+                    h_a = layer(a3, action_emb=anchor_a, compute_losses=False).hidden_states
+                    return float((h_a - anc_before).abs().max().item())
+                d_fa = tr.fast_a.detach() - snaps[0]
+                if a_tx is not None:
+                    a_f = a_tx.to(device=d_fa.device, dtype=torch.float32)
+                    raw_r = (a_f @ d_fa.float().T).abs().amax(dim=0) * tr.fast_b.detach().float().abs().amax(dim=0)
+                    rd = raw_r * (drift / raw_r.max().clamp_min(1e-12))
+                    tr.fast_a.copy_(snaps[0] + surgical_row_repair(d_fa, rd, anchor_tol))
+                    drift = _anc_drift()
+                if drift > anchor_tol:
+                    tr.fast_a.copy_(snaps[0] + (0.9 * anchor_tol / drift) * (tr.fast_a.detach() - snaps[0]))
+                    drift = _anc_drift()
         pred_f = layer(s_h, action_emb=support_a, compute_losses=False).hidden_states[:, -1].float()
         loss_after = float(F.mse_loss(pred_f, target_last).item())
-        bad = (
-            not math.isfinite(loss_after) or not math.isfinite(drift) or not torch.isfinite(fa).all()
-            or not torch.isfinite(fb).all() or not torch.isfinite(fbias).all()
-            or loss_after > loss_before + 1e-9 or drift > anchor_tol
-        )
-        if bad:
-            return _rollback_result(layer, snaps, gate_snap, loss_before)
+        ok = math.isfinite(loss_after) and math.isfinite(drift) and drift <= anchor_tol
+        if not (ok and loss_after <= loss_before + 1e-9 and all(bool(torch.isfinite(p).all()) for p in all_ps)):
+            return _rollback_result(layer, all_ps, snaps, gate_snap, loss_before)
     return {
         "loss_before": loss_before, "loss_after": loss_after, "anchor_drift": drift,
         "rolled_back": False, "base_sha256_ok": bool(tr.verify_base_integrity()),

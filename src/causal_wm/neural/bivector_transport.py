@@ -6,9 +6,32 @@ import math
 from typing import Any
 
 import torch
+import torch.nn as nn
 import torch.nn.functional as F
 
 import causal_wm.neural.cycle_bridge as cb
+from causal_wm.neural.cayley_hodge import cayley_bivector_step
+
+
+def init_out_fast(d_model: int, d_slot: int, fast_rank: int) -> tuple[nn.Parameter, nn.Parameter, nn.Parameter]:
+    """Zero-initialized low-rank output fast parameters (exact identity before adaptation)."""
+    r_out = min(fast_rank, d_model)
+    fa = nn.Parameter(torch.zeros(r_out, d_slot, dtype=torch.float32))
+    fb = torch.empty(d_model, r_out, dtype=torch.float32)
+    nn.init.orthogonal_(fb)
+    return fa, nn.Parameter(fb), nn.Parameter(torch.zeros(d_model, dtype=torch.float32))
+
+
+def project_output_delta(layer: Any, p_d: torch.Tensor, gx: torch.Tensor) -> torch.Tensor:
+    """Project pooled slot delta to d_model with ImmuneRegimeGate-gated out_fast residual."""
+    base: torch.Tensor = layer.out_proj(p_d.to(dtype=layer.out_proj.weight.dtype))
+    if bool(layer.transition.regime_gate.active.item()):
+        alpha_g = layer.transition.regime_gate.alpha(gx).squeeze(2).to(dtype=base.dtype)
+        pf = p_d.to(dtype=layer.out_fa.dtype)
+        delta = F.linear(F.linear(pf, layer.out_fa), layer.out_fb, layer.out_fbias).to(dtype=base.dtype)
+        base = base + alpha_g * delta
+    out: torch.Tensor = layer.gate * base
+    return out
 
 
 def gather_slot_mask_3d(
@@ -47,7 +70,8 @@ def coupled_bivector_transport(
     """Per-timestep skew-symmetric bivector transport + epistemic precision head (zero future leak)."""
     k_c = active.shape[2]
     a_dt = active.to(dtype=layer.biv_q.weight.dtype)
-    w_t = torch.einsum("btkd,btjd->btkj", layer.biv_q(a_dt), layer.biv_k(a_dt)) / math.sqrt(float(layer.d_slot))
+    q32, k32 = layer.biv_q(a_dt).float(), layer.biv_k(a_dt).float()
+    w_t = (torch.matmul(q32, k32.transpose(-1, -2)) / math.sqrt(float(layer.d_slot))).to(dtype=a_dt.dtype)
     eye = torch.eye(k_c, device=w_t.device, dtype=w_t.dtype).view(1, 1, k_c, k_c)
     w_t = w_t * (1.0 - eye)
     m_t = gather_slot_mask_3d(do_mask, idx_t, layer.n_slots, w_t.dtype)
@@ -56,10 +80,7 @@ def coupled_bivector_transport(
     biv_t = w_t - w_t.transpose(-1, -2)
     biv_eff = torch.tanh(biv_t) / math.sqrt(float(max(k_c, 1)))
     n_b = next_act.to(dtype=biv_eff.dtype)
-    trans = torch.einsum("btkj,btjd->btkd", biv_eff, n_b)
-    if m_t is not None:
-        trans = (1.0 - m_t.unsqueeze(-1)) * trans
-    coupled = (n_b + trans).to(dtype=next_act.dtype)
+    coupled = cayley_bivector_step(biv_eff, n_b, do_m_t=m_t).to(dtype=next_act.dtype)
     epist_t = F.softplus(layer.var_head(coupled.to(dtype=layer.var_head.weight.dtype))).squeeze(-1)
     if m_t is not None:
         epist_t = epist_t * (1.0 - m_t.to(dtype=epist_t.dtype))
